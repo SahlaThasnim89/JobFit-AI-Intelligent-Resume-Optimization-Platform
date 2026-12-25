@@ -35,8 +35,10 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Any, TypedDict, TypeVar
 
+import aiosqlite
 from dotenv import load_dotenv
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from openai import AsyncOpenAI, BadRequestError
@@ -63,6 +65,7 @@ OPENAI_FALLBACK_MODEL = "gpt-4o-mini"
 
 MAX_CRITIC_RETRIES = 2
 SEMANTIC_MATCH_THRESHOLD = 0.80
+DEFAULT_CHECKPOINT_DB_PATH = "jobfit.db"
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -983,6 +986,60 @@ def build_agent_graph(checkpointer: MemorySaver | None = None) -> Any:
 agent_graph = build_agent_graph()
 
 
+_sqlite_conn: aiosqlite.Connection | None = None
+_sqlite_graph: Any | None = None
+_graph_init_lock: asyncio.Lock | None = None
+
+
+def _checkpoint_backend() -> str:
+    backend = (os.getenv("AGENT_CHECKPOINT_BACKEND") or "sqlite").strip().lower()
+    return backend if backend in {"sqlite", "memory"} else "sqlite"
+
+
+def _checkpoint_db_path() -> str:
+    configured = (os.getenv("AGENT_CHECKPOINT_DB_PATH") or "").strip()
+    return configured or DEFAULT_CHECKPOINT_DB_PATH
+
+
+async def _get_sqlite_graph() -> Any:
+    """Lazily compile the graph with an AsyncSqliteSaver on the shared DB file."""
+    global _sqlite_conn, _sqlite_graph, _graph_init_lock
+    if _sqlite_graph is not None:
+        return _sqlite_graph
+    if _graph_init_lock is None:
+        _graph_init_lock = asyncio.Lock()
+    async with _graph_init_lock:
+        if _sqlite_graph is None:
+            conn = await aiosqlite.connect(_checkpoint_db_path())
+            try:
+                saver = AsyncSqliteSaver(conn)
+                await saver.setup()
+            except Exception:
+                await conn.close()
+                raise
+            _sqlite_conn = conn
+            _sqlite_graph = build_agent_graph(saver)
+    return _sqlite_graph
+
+
+async def get_checkpointer_graph() -> Any:
+    """Return the active graph: SQLite-backed by default, in-memory when configured."""
+    if _checkpoint_backend() == "memory":
+        return agent_graph
+    return await _get_sqlite_graph()
+
+
+async def close_agent_checkpointer() -> None:
+    """Close the SQLite checkpoint connection (threads remain persisted on disk)."""
+    global _sqlite_conn, _sqlite_graph, _graph_init_lock
+    conn = _sqlite_conn
+    _sqlite_conn = None
+    _sqlite_graph = None
+    _graph_init_lock = None
+    if conn is not None:
+        await conn.close()
+
+
 def _thread_config(thread_id: str) -> dict[str, Any]:
     return {"configurable": {"thread_id": thread_id}}
 
@@ -1021,7 +1078,8 @@ async def run_resume_agent(
 ) -> dict[str, Any]:
     """Run the agent graph from the start for a new (or supplied) thread id."""
     thread_id = thread_id or uuid.uuid4().hex
-    result = await agent_graph.ainvoke(
+    graph = await get_checkpointer_graph()
+    result = await graph.ainvoke(
         {"job_description": job_description, "resume_text": resume_text},
         config=_thread_config(thread_id),
     )
@@ -1033,7 +1091,8 @@ async def resume_agent_with_clarification(
     clarification: Any,
 ) -> dict[str, Any]:
     """Resume an interrupted run with the user's clarification response."""
-    result = await agent_graph.ainvoke(
+    graph = await get_checkpointer_graph()
+    result = await graph.ainvoke(
         Command(resume=clarification),
         config=_thread_config(thread_id),
     )
@@ -1067,7 +1126,8 @@ async def analyze_job_fit(job_description: str, resume_text: str) -> dict[str, A
 
 async def get_thread_snapshot(thread_id: str) -> dict[str, Any]:
     """Inspect a checkpointed thread: existence and pending clarification state."""
-    snapshot = await agent_graph.aget_state(_thread_config(thread_id))
+    graph = await get_checkpointer_graph()
+    snapshot = await graph.aget_state(_thread_config(thread_id))
     interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
     clarification: Any = None
     if interrupts:
@@ -1090,7 +1150,9 @@ __all__ = [
     "analyze_job_fit",
     "build_agent_graph",
     "call_structured",
+    "close_agent_checkpointer",
     "critic_verify",
+    "get_checkpointer_graph",
     "get_llm_providers",
     "get_thread_snapshot",
     "hitl_clarify",

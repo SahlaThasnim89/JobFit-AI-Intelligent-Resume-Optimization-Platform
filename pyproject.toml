@@ -17,6 +17,7 @@ dependencies = [
     "openai>=1.40.0",
     "langfuse>=3.0.0",
     "mcp>=1.0.0",
+    "langgraph-checkpoint-sqlite>=2.0.0",
 ]
 
 [dependency-groups]

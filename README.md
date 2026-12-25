@@ -39,7 +39,9 @@ The existing job scraping/storage API is preserved for backwards compatibility, 
                                       |
                                       v
    +---------------------------------------------------------------------------------+
-   | services/agent_graph.py -- LangGraph StateGraph + MemorySaver checkpointer       |
+   | services/agent_graph.py -- LangGraph StateGraph + checkpointer                  |
+   |                            AsyncSqliteSaver on jobfit.db by default             |
+   |                            (MemorySaver via AGENT_CHECKPOINT_BACKEND=memory)    |
    |                                                                                 |
    |   START                                                                         |
    |     |                                                                           |
@@ -70,7 +72,7 @@ The existing job scraping/storage API is preserved for backwards compatibility, 
    3. generic OpenAI-compatible        is set (no-op otherwise)
           |
           v
-   SQLite jobfit.db  (legacy `jobs` table, models/job_model.py)
+   SQLite jobfit.db  (legacy `jobs` table + LangGraph checkpoints)
 ```
 
 ### Pipeline nodes
@@ -79,7 +81,7 @@ The existing job scraping/storage API is preserved for backwards compatibility, 
 |---|---|
 | `parse_inputs` | Runs two strict JSON LLM extractions: `ParsedJD` from the job description and `CandidateEvidence` from the resume (only facts explicitly present). |
 | `analyze_gaps` | Deterministic scorer: weighted keyword matching (with skill synonym canonicalization such as `Postgres` -> `postgresql`, `k8s` -> `kubernetes`) plus fuzzy semantic similarity. `match_score = 60% keyword + 40% semantic`; must-have skills weigh 2x nice-to-have. Missing must-have skills become `critical_gaps`. |
-| `hitl_clarify` | Calls LangGraph `interrupt()` with the gap questions. The graph pauses (checkpointed in `MemorySaver`). On `Command(resume=answers)` it merges confirmed skills/notes into `CandidateEvidence` and returns to `analyze_gaps` to re-score. |
+| `hitl_clarify` | Calls LangGraph `interrupt()` with the gap questions. The graph pauses (checkpointed in `AsyncSqliteSaver` on `jobfit.db` by default, so it survives restarts). On `Command(resume=answers)` it merges confirmed skills/notes into `CandidateEvidence` and returns to `analyze_gaps` to re-score. |
 | `tailor_resume` | Rewrites the summary and 3-6 bullets using ONLY verified candidate evidence. On retries it receives the previous attempt plus `CriticVerdict.feedback`. |
 | `critic_verify` | Audits the summary, every bullet, and ATS keywords against `CandidateEvidence`, returning `CriticVerdict`. A failed verdict routes back to `tailor_resume`, bounded to **max 2 retries** (3 tailoring attempts total); otherwise the run ends with `status="max_retries_exceeded"`. |
 
@@ -117,6 +119,7 @@ LLM calls go through an OpenAI-compatible client with provider fallback:
     |-- conftest.py              # Clears provider env -> strictly offline suite
     |-- golden/                  # Golden-set fixtures (clean, retry, HITL)
     |-- test_agent_graph.py
+    |-- test_checkpointer.py      # SQLite HITL persistence across restarts
     `-- test_v2_api_and_mcp.py
 ```
 
@@ -172,6 +175,8 @@ Copy `.env.example` to `.env`. `.env` is git-ignored.
 | `LLM_FALLBACK_API_KEY` | No | - | Fallback provider #2 (any OpenAI-compatible API). |
 | `LLM_FALLBACK_BASE_URL` | No | `https://api.openai.com/v1` | Fallback base URL. |
 | `LLM_FALLBACK_MODEL` | No | `gpt-4o-mini` | Fallback model. |
+| `AGENT_CHECKPOINT_BACKEND` | No | `sqlite` | Checkpointer backend: `sqlite` persists HITL threads in `jobfit.db` across restarts; `memory` uses ephemeral in-process `MemorySaver`. |
+| `AGENT_CHECKPOINT_DB_PATH` | No | `jobfit.db` | SQLite file for LangGraph checkpoints (defaults to the existing app database). |
 | `LANGFUSE_PUBLIC_KEY` | No | - | Enables Langfuse tracing when set (no-op otherwise). |
 | `LANGFUSE_SECRET_KEY` | No | - | Langfuse secret key. |
 | `LANGFUSE_HOST` | No | Langfuse default | Langfuse host, e.g. `https://cloud.langfuse.com`. |
@@ -326,7 +331,7 @@ The response has the same shape as `/tailor/start`, with `status`:
 - `"completed"` - critic passed (`retry_count` is 0, 1, or 2);
 - `"max_retries_exceeded"` - critic still rejected after 2 retries; inspect `critic_verdict.feedback` and `tailored_resume`.
 
-**Thread state:** checkpoints live in `MemorySaver` (in-process memory). Run a **single** uvicorn worker so `/tailor/resume` reaches the same checkpoint store, and note that active threads are lost on restart. For multi-worker or durable HITL sessions, swap in a persistent LangGraph checkpointer.
+**Thread state (HITL persistence):** by default the graph is compiled with `AsyncSqliteSaver` using the existing `jobfit.db` (checkpoints are stored in the `checkpoints`/`writes` tables alongside the legacy `jobs` table). Interrupted `/tailor/start` threads and their clarification state **survive server restarts** and can be resumed later with the same `thread_id`. Keep a single uvicorn worker when using SQLite; for multi-worker or horizontally scaled deployments use a shared Postgres/Redis LangGraph checkpointer. Set `AGENT_CHECKPOINT_BACKEND=memory` for ephemeral in-process `MemorySaver` (the offline test suite does this).
 
 ---
 
@@ -360,7 +365,7 @@ Golden cases in `tests/golden/`:
 | `hallucination_retry.json` | Tailored output invents `AWS` and `Terraform`; critic rejects with fabricated claims and feedback; retry gets the feedback and produces grounded output; `retry_count == 1`. |
 | `hitl_interrupt_resume.json` | Resume lacks must-have `Kubernetes`; graph pauses at `interrupt()` with a clarifying question; resume merges confirmed experience, re-scores, then completes. |
 
-`tests/test_agent_graph.py` also covers bounded critic retries (max 2), skip-clarification flow, deterministic synonym/semantic scoring, provider fallback order, missing-key 503 behavior, Langfuse no-op, and JSON fence parsing. `tests/test_v2_api_and_mcp.py` covers all `/api/v2` routes, status/error mappings, and MCP tool registration/dispatch.
+`tests/test_agent_graph.py` also covers bounded critic retries (max 2), skip-clarification flow, deterministic synonym/semantic scoring, provider fallback order, missing-key 503 behavior, Langfuse no-op, and JSON fence parsing. `tests/test_v2_api_and_mcp.py` covers all `/api/v2` routes, status/error mappings, and MCP tool registration/dispatch. `tests/test_checkpointer.py` verifies that HITL threads in `AsyncSqliteSaver` survive a simulated server restart and can be resumed from the persisted SQLite file.
 
 ---
 
@@ -441,7 +446,7 @@ docker build -t jobfit-ai .
 docker run --rm -p 8000:8000 --env-file .env jobfit-ai
 ```
 
-Optional SQLite persistence (database defaults to `/app/jobfit.db`):
+Optional SQLite persistence (database defaults to `/app/jobfit.db`; this persists both the legacy `jobs` table and HITL checkpoint threads across restarts):
 ```bash
 docker run --rm -p 8000:8000 --env-file .env \
   -v "$(pwd)/jobfit.db:/app/jobfit.db" jobfit-ai
@@ -457,7 +462,7 @@ docker run --rm -i --env-file .env jobfit-ai python mcp_server.py
 ## Notes and limitations
 
 - **Legacy compatibility:** existing `Job` model, `jobfit.db`, and `routes/job_route.py` endpoints are untouched. `jobfit.db` is ignored by git and created at runtime (or reused if present).
-- **HITL state:** `MemorySaver` is in-memory and per-process; see the thread-state note above.
+- **HITL state:** persisted across restarts in `jobfit.db` via `AsyncSqliteSaver` by default; set `AGENT_CHECKPOINT_BACKEND=memory` for ephemeral in-process state or point `AGENT_CHECKPOINT_DB_PATH` at another SQLite file. See the thread-state note above.
 - **Deterministic scoring:** semantic similarity uses canonicalized tokens, synonym mapping, and fuzzy sequence matching - no embedding model or external call.
 - **Tracing:** Langfuse spans are created for every node and LLM call only when `LANGFUSE_PUBLIC_KEY` is configured; otherwise tracing is a silent no-op.
 - **Critic retries:** bounded to 2 retries after the first tailoring attempt; the loop never exceeds 3 tailoring calls.
