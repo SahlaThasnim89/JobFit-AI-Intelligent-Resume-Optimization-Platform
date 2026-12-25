@@ -1,0 +1,463 @@
+# JobFit-AI
+
+Agentic AI & grounded resume optimization platform.
+
+JobFit-AI turns a job description and a candidate resume into:
+
+1. a strict, structured representation of the job requirements and verified candidate evidence,
+2. a deterministic fit analysis (keyword + semantic match scores and real skill gaps),
+3. a human-in-the-loop clarification step when must-have skills lack evidence, and
+4. a tailored resume summary and bullet points audited by a claim-checking critic so that no skills, metrics, or job titles are fabricated.
+
+The existing job scraping/storage API is preserved for backwards compatibility, and the same agent is exposed to MCP clients (Claude Code, Cursor, ZCode) through `mcp_server.py`.
+
+---
+
+## Architecture
+
+```
+                  +------------------------------------------------------+
+                  |        Clients: HTTP (/api/v2/*) / MCP clients       |
+                  |              ZCode, Cursor, Claude Code              |
+                  +------------------+-----------------------+-----------+
+                                     |                       |
+                    JSON over HTTP   |                       | MCP tools over stdio/HTTP
+                                     v                       v
+       +---------------------------------------+   +-----------------------------+
+       | FastAPI  (main.py)                    |   | mcp_server.py               |
+       |   routes/agent_routes.py              |   |   MCPServer (mcp 2.x,       |
+       |     POST /api/v2/tailor/start         |   |   FastMCP successor)        |
+       |     POST /api/v2/tailor/resume        |   |     analyze_job_fit         |
+       |     POST /api/v2/analyze-fit          |   |     tailor_resume_grounded  |
+       |                                       |   |                             |
+       |   routes/job_route.py  (legacy API)   |   +--------------+--------------+
+       |     /analyze-job, /analyze-job-link,  |                  |
+       |     /upload-resume, ...               |                  |
+       +------------------+--------------------+------------------+
+                          |                       |
+                          +-----------+-----------+
+                                      |
+                                      v
+   +---------------------------------------------------------------------------------+
+   | services/agent_graph.py -- LangGraph StateGraph + MemorySaver checkpointer       |
+   |                                                                                 |
+   |   START                                                                         |
+   |     |                                                                           |
+   |     v                                                                           |
+   |   parse_inputs  --- LLM extracts strict ParsedJD + CandidateEvidence            |
+   |     |                                                                           |
+   |     v                                                                           |
+   |   analyze_gaps  --- deterministic keyword + semantic scoring (no LLM call)      |
+   |     |                                                                           |
+   |     +--- critical gaps & not clarified ---> hitl_clarify                       |
+   |     |                                          | interrupt()                    |
+   |     |                                          | resumes with Command(resume=)  |
+   |     |                                          +------> back to analyze_gaps    |
+   |     |                                                                           |
+   |     +--- no critical gaps / clarified ------> tailor_resume <--------+          |
+   |                                                |                     |          |
+   |                                                v                     | fail     |
+   |                                            critic_verify ------------+ (max 2   |
+   |                                                | pass                 retries)  |
+   |                                                v                                |
+   |                                               END                               |
+   +---------------------------------------------------------------------------------+
+          |                                |                              |
+          v                                v                              v
+   LLM providers (fallback order)     Optional tracing             schemas/agent_schemas.py
+   1. DeepSeek / Token Router          Langfuse spans, only        strict Pydantic contracts
+   2. Groq                             when LANGFUSE_PUBLIC_KEY    (extra="forbid", strict)
+   3. generic OpenAI-compatible        is set (no-op otherwise)
+          |
+          v
+   SQLite jobfit.db  (legacy `jobs` table, models/job_model.py)
+```
+
+### Pipeline nodes
+
+| Node | What it does |
+|---|---|
+| `parse_inputs` | Runs two strict JSON LLM extractions: `ParsedJD` from the job description and `CandidateEvidence` from the resume (only facts explicitly present). |
+| `analyze_gaps` | Deterministic scorer: weighted keyword matching (with skill synonym canonicalization such as `Postgres` -> `postgresql`, `k8s` -> `kubernetes`) plus fuzzy semantic similarity. `match_score = 60% keyword + 40% semantic`; must-have skills weigh 2x nice-to-have. Missing must-have skills become `critical_gaps`. |
+| `hitl_clarify` | Calls LangGraph `interrupt()` with the gap questions. The graph pauses (checkpointed in `MemorySaver`). On `Command(resume=answers)` it merges confirmed skills/notes into `CandidateEvidence` and returns to `analyze_gaps` to re-score. |
+| `tailor_resume` | Rewrites the summary and 3-6 bullets using ONLY verified candidate evidence. On retries it receives the previous attempt plus `CriticVerdict.feedback`. |
+| `critic_verify` | Audits the summary, every bullet, and ATS keywords against `CandidateEvidence`, returning `CriticVerdict`. A failed verdict routes back to `tailor_resume`, bounded to **max 2 retries** (3 tailoring attempts total); otherwise the run ends with `status="max_retries_exceeded"`. |
+
+LLM calls go through an OpenAI-compatible client with provider fallback:
+**`DEEPSEEK_*` (DeepSeek direct or Token Router) -> Groq -> generic `LLM_FALLBACK_*`**. Every response is validated against the strict Pydantic schema with one repair attempt per provider before falling back.
+
+---
+
+## Project structure
+
+```
+.
+|-- main.py                      # FastAPI app (legacy + /api/v2 routers)
+|-- run.py                       # Local runner (127.0.0.1:8000)
+|-- mcp_server.py                # MCP server (MCPServer / FastMCP)
+|-- pyproject.toml, uv.lock      # uv-compatible packaging
+|-- Dockerfile, .dockerignore    # Container image
+|-- .env.example                 # Environment template
+|-- db/session.py                # Async SQLAlchemy engine/session (SQLite)
+|-- models/job_model.py          # Legacy Job model (unchanged)
+|-- routes/
+|   |-- job_route.py             # Legacy endpoints (unchanged)
+|   `-- agent_routes.py          # /api/v2 agent endpoints
+|-- schemas/
+|   |-- job_schema.py            # Legacy schemas (unchanged)
+|   |-- agent_schemas.py         # Strict agent contracts
+|   `-- agent_api.py             # /api/v2 request models
+|-- services/
+|   |-- job_service.py           # Legacy job persistence
+|   `-- agent_graph.py           # LLM client, scorer, StateGraph, helpers
+|-- utils/
+|   |-- extractDataWithAI.py     # Legacy Groq JD extraction
+|   `-- job_scraper.py           # Playwright LinkedIn scraper
+`-- tests/
+    |-- conftest.py              # Clears provider env -> strictly offline suite
+    |-- golden/                  # Golden-set fixtures (clean, retry, HITL)
+    |-- test_agent_graph.py
+    `-- test_v2_api_and_mcp.py
+```
+
+---
+
+## Quick start (uv)
+
+Requirements: Python 3.11+ and [uv](https://docs.astral.sh/uv/). Playwright's Chromium is only needed for the legacy URL scraping endpoint.
+
+```bash
+uv sync
+uv run playwright install chromium
+
+cp .env.example .env
+# Edit .env and set at least DEEPSEEK_API_KEY
+
+uv run python run.py
+# or: uv run uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+- API docs (Swagger): http://127.0.0.1:8000/docs
+- Health/root: `GET /` -> `{"Hello": "World"}`
+
+Run the offline test suite (mocked LLM, no API keys or network needed):
+
+```bash
+uv run pytest -q
+```
+
+Lint the new agent code:
+
+```bash
+uv run ruff check main.py mcp_server.py routes/agent_routes.py \
+  schemas/agent_schemas.py schemas/agent_api.py services/agent_graph.py tests
+```
+
+> The legacy modules (`routes/job_route.py`, `utils/`, `models/`, `db/`, `services/job_service.py`) are intentionally left unchanged to preserve existing database models and API behavior, so a repo-wide `ruff check .` still reports pre-existing style findings there.
+
+---
+
+## Environment variables
+
+Copy `.env.example` to `.env`. `.env` is git-ignored.
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `DEEPSEEK_API_KEY` | Yes (for agent endpoints) | - | Primary OpenAI-compatible provider key (DeepSeek direct or Token Router). |
+| `DEEPSEEK_BASE_URL` | No | `https://api.deepseek.com` | Set to `https://api.tokenrouter.com/v1` when using Token Router. |
+| `DEEPSEEK_MODEL` | No | `deepseek-chat` | Model id; e.g. Token Router may use `deepseek/deepseek-v4.1-flash-1214-free`. |
+| `GROQ_API_KEY` | No | - | Fallback provider #1 (skipped if unset). |
+| `GROQ_BASE_URL` | No | `https://api.groq.com/openai/v1` | Groq OpenAI-compatible endpoint. |
+| `GROQ_MODEL` | No | `llama-3.1-8b-instant` | Groq model. |
+| `LLM_FALLBACK_API_KEY` | No | - | Fallback provider #2 (any OpenAI-compatible API). |
+| `LLM_FALLBACK_BASE_URL` | No | `https://api.openai.com/v1` | Fallback base URL. |
+| `LLM_FALLBACK_MODEL` | No | `gpt-4o-mini` | Fallback model. |
+| `LANGFUSE_PUBLIC_KEY` | No | - | Enables Langfuse tracing when set (no-op otherwise). |
+| `LANGFUSE_SECRET_KEY` | No | - | Langfuse secret key. |
+| `LANGFUSE_HOST` | No | Langfuse default | Langfuse host, e.g. `https://cloud.langfuse.com`. |
+
+Providers are tried in order: DeepSeek -> Groq -> generic fallback. If no provider is configured, agent endpoints return **503** with an actionable message.
+
+---
+
+## API reference
+
+### Legacy endpoints (preserved, unchanged)
+
+| Method & path | Description |
+|---|---|
+| `GET /` | Hello world health response. |
+| `POST /analyze-job` | Body `{company, job_title, job_description}`; legacy Groq extraction + saves a `Job` row. |
+| `POST /analyze-job-link?url=...` | Playwright scrape of a job URL (LinkedIn-style selectors) + extraction + save. |
+| `POST /upload-resume` | Multipart upload placeholder (returns filename); preserved as-is. |
+| `GET /items/{item_id}` | Existing placeholder route. |
+| `POST /compute-match` | Existing placeholder route. |
+
+### Agent API (`/api/v2`)
+
+Common error responses:
+- **422** - request validation failed (e.g. empty `job_description` / `resume_text`, missing `clarification`).
+- **404** - `thread_id` not found (resume endpoint).
+- **409** - thread exists but is not awaiting clarification.
+- **503** - LLM provider missing/unavailable (`AgentLLMError`).
+- **500** - unexpected agent failure.
+
+#### `POST /api/v2/analyze-fit`
+
+Extracts `ParsedJD` + `CandidateEvidence` via LLM, then runs deterministic scoring only (no resume generation).
+
+Request:
+```json
+{
+  "job_description": "Backend Engineer (Remote). Must have Python, PostgreSQL, Kubernetes. Nice: AWS.",
+  "resume_text": "Backend Engineer at Acme (2021-2024). Built Python APIs with PostgreSQL, cut latency 40%. Docker."
+}
+```
+
+Response (example):
+```json
+{
+  "status": "completed",
+  "parsed_jd": {
+    "role_title": "Backend Engineer",
+    "must_have_skills": ["Python", "PostgreSQL", "Kubernetes"],
+    "nice_to_have_skills": ["AWS"],
+    "experience_years": null,
+    "location_constraints": ["Remote"]
+  },
+  "candidate_evidence": {
+    "verified_skills": ["Python", "PostgreSQL", "Docker"],
+    "roles": ["Backend Engineer at Acme (2021-2024)"],
+    "metrics": ["Cut latency by 40%"],
+    "projects": []
+  },
+  "gap_analysis": {
+    "match_score": 64,
+    "matched_items": ["Python", "PostgreSQL"],
+    "missing_items": ["Kubernetes", "AWS"],
+    "clarifying_questions": ["Your resume shows no evidence of 'Kubernetes', ..."]
+  },
+  "match_score": 64,
+  "keyword_score": 57.14,
+  "semantic_score": 73.57,
+  "critical_gaps": ["Kubernetes"]
+}
+```
+
+#### `POST /api/v2/tailor/start`
+
+Runs the full graph until it either completes or pauses at the HITL interrupt.
+
+Request:
+```json
+{
+  "job_description": "Senior Backend Engineer (Remote). Must have Python and Kubernetes.",
+  "resume_text": "Senior Backend Engineer at Acme (2021-2024). Built Python services; reduced latency by 40%.",
+  "thread_id": "optional-custom-thread-id"
+}
+```
+`thread_id` is optional; one is generated if omitted.
+
+If critical gaps exist, the response is `200` with:
+```json
+{
+  "thread_id": "8b0c62f0c0d84c1a9f27e9a5d1a2f3b4",
+  "status": "awaiting_clarification",
+  "awaiting_clarification": true,
+  "clarification": {
+    "type": "clarification_required",
+    "message": "Some must-have requirements are not evidenced in the resume. Confirm any unlisted experience or skip to continue.",
+    "critical_gaps": ["Kubernetes"],
+    "questions": ["Your resume shows no evidence of 'Kubernetes', which the job lists as required. ..."],
+    "match_score": 64,
+    "how_to_respond": "Resume with a string, a list of confirmed skills, or an object such as {'confirmed_skills': [...], 'answers': {skill: answer}}."
+  },
+  "clarified": false,
+  "parsed_jd": { "...": "..." },
+  "candidate_evidence": { "...": "..." },
+  "gap_analysis": { "...": "..." },
+  "keyword_score": 42.86,
+  "semantic_score": 68.57,
+  "critical_gaps": ["Kubernetes"],
+  "tailored_resume": null,
+  "critic_verdict": null,
+  "retry_count": 0
+}
+```
+
+If there are no critical gaps (or all are covered), the run goes through `tailor_resume` and `critic_verify` in the same request and returns `status: "completed"` with `tailored_resume`:
+```json
+{
+  "summary": "...",
+  "tailored_bullets": ["..."],
+  "ats_keywords_added": ["Python", "PostgreSQL"]
+}
+```
+and `critic_verdict`:
+```json
+{
+  "passed": true,
+  "fabricated_claims": [],
+  "feedback": "All claims are grounded in the verified evidence."
+}
+```
+
+#### `POST /api/v2/tailor/resume`
+
+Resumes an interrupted thread with the user's answers. `clarification` also accepts the alias `answers`.
+
+Request:
+```json
+{
+  "thread_id": "8b0c62f0c0d84c1a9f27e9a5d1a2f3b4",
+  "clarification": {
+    "confirmed_skills": ["Kubernetes"],
+    "notes": ["Managed Kubernetes clusters at Acme for 2 years, cutting deploy time by 30%"]
+  }
+}
+```
+
+Accepted clarification formats (string, list, or object):
+- Free text: `"I used Kubernetes at Acme for 2 years"` - adds any critical-gap skills named in the text plus a candidate-confirmation note. `"skip"` skips without adding evidence.
+- List of confirmed skills: `["Kubernetes"]`.
+- Object: `{"confirmed_skills": [...], "answers": {"Kubernetes": "yes, at Acme"}, "notes": ["..."]}`.
+
+The response has the same shape as `/tailor/start`, with `status`:
+- `"completed"` - critic passed (`retry_count` is 0, 1, or 2);
+- `"max_retries_exceeded"` - critic still rejected after 2 retries; inspect `critic_verdict.feedback` and `tailored_resume`.
+
+**Thread state:** checkpoints live in `MemorySaver` (in-process memory). Run a **single** uvicorn worker so `/tailor/resume` reaches the same checkpoint store, and note that active threads are lost on restart. For multi-worker or durable HITL sessions, swap in a persistent LangGraph checkpointer.
+
+---
+
+## Agent data contracts
+
+All models in `schemas/agent_schemas.py` use `extra="forbid"`, strict types, whitespace stripping, and blank-item rejection/order-preserving case-insensitive dedupe for string lists.
+
+| Model | Fields |
+|---|---|
+| `ParsedJD` | `role_title`, `must_have_skills`, `nice_to_have_skills`, `experience_years`, `location_constraints` |
+| `CandidateEvidence` | `verified_skills`, `roles`, `metrics`, `projects` |
+| `GapAnalysis` | `match_score` (0-100), `matched_items`, `missing_items`, `clarifying_questions` |
+| `TailoredResumeOutput` | `summary`, `tailored_bullets`, `ats_keywords_added` |
+| `CriticVerdict` | `passed`, `fabricated_claims`, `feedback` (rejects `passed=true` with fabrications, and rejects `passed=false` with blank feedback) |
+
+---
+
+## Offline golden-set tests
+
+The suite is strictly offline: `tests/conftest.py` clears all provider/tracing env vars before each test, and tests inject mocked LLM outputs through `services.agent_graph.call_structured`.
+
+```bash
+uv run pytest -q
+```
+
+Golden cases in `tests/golden/`:
+
+| Fixture | Scenario |
+|---|---|
+| `clean_pass.json` | All requirements evidenced; first tailored output is grounded; critic passes; score 100. |
+| `hallucination_retry.json` | Tailored output invents `AWS` and `Terraform`; critic rejects with fabricated claims and feedback; retry gets the feedback and produces grounded output; `retry_count == 1`. |
+| `hitl_interrupt_resume.json` | Resume lacks must-have `Kubernetes`; graph pauses at `interrupt()` with a clarifying question; resume merges confirmed experience, re-scores, then completes. |
+
+`tests/test_agent_graph.py` also covers bounded critic retries (max 2), skip-clarification flow, deterministic synonym/semantic scoring, provider fallback order, missing-key 503 behavior, Langfuse no-op, and JSON fence parsing. `tests/test_v2_api_and_mcp.py` covers all `/api/v2` routes, status/error mappings, and MCP tool registration/dispatch.
+
+---
+
+## MCP server
+
+`mcp_server.py` exposes JobFit-AI as MCP tools for Claude Code, Cursor, ZCode, or any MCP client.
+
+Run directly:
+```bash
+uv run python mcp_server.py            # stdio transport (default)
+# optional: MCP_TRANSPORT=sse or MCP_TRANSPORT=streamable-http
+```
+
+Tools:
+| Tool | Parameters | Description |
+|---|---|---|
+| `analyze_job_fit` | `job_description`, `resume_text` | Deterministic fit analysis (same as `/api/v2/analyze-fit`). Returns match scores, matched/missing items, critical gaps, questions. |
+| `tailor_resume_grounded` | `job_description`, `resume_text`, `thread_id`, `clarification`, `confirmed_skills` | Starts a grounded tailoring run. If it returns `status: "awaiting_clarification"`, ask the user the returned questions, then call again with the same `thread_id` plus `clarification` (free text or `"skip"`) and/or `confirmed_skills`. |
+
+Client configuration:
+
+**ZCode** - workspace `.zcode/config.json` (auto-connects on session start; `.zcode/` is git-ignored):
+```json
+{
+  "mcp": {
+    "servers": {
+      "jobfit-ai": {
+        "command": "uv",
+        "args": [
+          "run",
+          "--directory",
+          "C:/Users/sahla/projects/JobFit-AI-Intelligent-Resume-Optimization-Platform",
+          "python",
+          "mcp_server.py"
+        ]
+      }
+    }
+  }
+}
+```
+
+**Cursor** - `.cursor/mcp.json` (project) or `~/.cursor/mcp.json` (global):
+```json
+{
+  "mcpServers": {
+    "jobfit-ai": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "C:/Users/sahla/projects/JobFit-AI-Intelligent-Resume-Optimization-Platform",
+        "python",
+        "mcp_server.py"
+      ]
+    }
+  }
+}
+```
+
+**Claude Code**:
+```bash
+claude mcp add jobfit-ai -- uv run --directory "C:/Users/sahla/projects/JobFit-AI-Intelligent-Resume-Optimization-Platform" python mcp_server.py
+```
+or add the same `mcpServers` object to `.mcp.json` in the repository root and check with `/mcp`.
+
+Notes:
+- Use the absolute path to `uv` (e.g. `C:/Users/sahla/AppData/Local/hermes/bin/uv.exe`) if the client cannot find `uv` on `PATH`.
+- The server loads the project's `.env` automatically because `--directory` changes its working directory to the repository.
+
+---
+
+## Docker
+
+The image uses `python:3.12-slim`, installs dependencies via `uv` from `uv.lock`, installs Playwright Chromium + OS libraries, runs as non-root `appuser`, and includes a `HEALTHCHECK` against `GET /`.
+
+```bash
+docker build -t jobfit-ai .
+docker run --rm -p 8000:8000 --env-file .env jobfit-ai
+```
+
+Optional SQLite persistence (database defaults to `/app/jobfit.db`):
+```bash
+docker run --rm -p 8000:8000 --env-file .env \
+  -v "$(pwd)/jobfit.db:/app/jobfit.db" jobfit-ai
+```
+
+Run the MCP server inside the image over stdio:
+```bash
+docker run --rm -i --env-file .env jobfit-ai python mcp_server.py
+```
+
+---
+
+## Notes and limitations
+
+- **Legacy compatibility:** existing `Job` model, `jobfit.db`, and `routes/job_route.py` endpoints are untouched. `jobfit.db` is ignored by git and created at runtime (or reused if present).
+- **HITL state:** `MemorySaver` is in-memory and per-process; see the thread-state note above.
+- **Deterministic scoring:** semantic similarity uses canonicalized tokens, synonym mapping, and fuzzy sequence matching - no embedding model or external call.
+- **Tracing:** Langfuse spans are created for every node and LLM call only when `LANGFUSE_PUBLIC_KEY` is configured; otherwise tracing is a silent no-op.
+- **Critic retries:** bounded to 2 retries after the first tailoring attempt; the loop never exceeds 3 tailoring calls.

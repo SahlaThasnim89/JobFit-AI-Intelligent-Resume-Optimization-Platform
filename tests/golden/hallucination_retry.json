@@ -1,0 +1,68 @@
+{
+  "name": "hallucination_retry",
+  "description": "First tailored output invents AWS and Terraform; the critic rejects it and triggers a retry that produces grounded output.",
+  "job_description": "Platform Engineer (Remote). Must have Python and Kubernetes. Nice to have Terraform. 4+ years of experience.",
+  "resume_text": "Platform Engineer at Acme (2022-2024)\n- Automated Python deployments with Kubernetes.\n- Cut deploy time by 30%.",
+  "llm": {
+    "parsed_jd": {
+      "role_title": "Platform Engineer",
+      "must_have_skills": ["Python", "Kubernetes"],
+      "nice_to_have_skills": ["Terraform"],
+      "experience_years": "4+ years",
+      "location_constraints": ["Remote"]
+    },
+    "candidate_evidence": {
+      "verified_skills": ["Python", "Kubernetes"],
+      "roles": ["Platform Engineer at Acme (2022-2024)"],
+      "metrics": ["Cut deploy time by 30%"],
+      "projects": []
+    },
+    "tailor_responses": [
+      {
+        "summary": "AWS-certified Platform Engineer with Terraform expertise and Python automation experience at Acme (2022-2024).",
+        "tailored_bullets": [
+          "Provisioned AWS infrastructure with Terraform for platform teams.",
+          "Automated Python deployments with Kubernetes at Acme, cutting deploy time by 30%."
+        ],
+        "ats_keywords_added": ["Python", "Kubernetes", "AWS", "Terraform"]
+      },
+      {
+        "summary": "Platform Engineer with experience automating Python deployments on Kubernetes at Acme (2022-2024).",
+        "tailored_bullets": [
+          "Automated Python deployments with Kubernetes at Acme, cutting deploy time by 30%."
+        ],
+        "ats_keywords_added": ["Python", "Kubernetes"]
+      }
+    ],
+    "critic_responses": [
+      {
+        "passed": false,
+        "fabricated_claims": [
+          "AWS-certified",
+          "Terraform expertise",
+          "Provisioned AWS infrastructure with Terraform for platform teams."
+        ],
+        "feedback": "Remove the unverified AWS and Terraform claims; neither appears in the candidate evidence."
+      },
+      {
+        "passed": true,
+        "fabricated_claims": [],
+        "feedback": "All claims are grounded in the verified evidence."
+      }
+    ]
+  },
+  "expected": {
+    "status": "completed",
+    "awaiting_clarification": false,
+    "retry_count": 1,
+    "critic_passed": true,
+    "tailor_calls": 2,
+    "critic_calls": 2,
+    "feedback_substring": "Remove the unverified AWS and Terraform claims",
+    "tailored_summary": "Platform Engineer with experience automating Python deployments on Kubernetes at Acme (2022-2024).",
+    "tailored_bullets": [
+      "Automated Python deployments with Kubernetes at Acme, cutting deploy time by 30%."
+    ],
+    "ats_keywords_added": ["Python", "Kubernetes"]
+  }
+}

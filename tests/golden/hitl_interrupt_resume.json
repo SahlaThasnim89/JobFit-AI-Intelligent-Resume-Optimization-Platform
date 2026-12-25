@@ -1,0 +1,61 @@
+{
+  "name": "hitl_interrupt_resume",
+  "description": "Resume lacks evidence for the must-have Kubernetes requirement; the graph pauses at interrupt(), then resumes with confirmed experience.",
+  "job_description": "Senior Backend Engineer (Remote). Must have Python and Kubernetes. Nice to have AWS. 5+ years of experience.",
+  "resume_text": "Senior Backend Engineer at Acme (2021-2024)\n- Built Python services.\n- Reduced latency by 40%.",
+  "llm": {
+    "parsed_jd": {
+      "role_title": "Senior Backend Engineer",
+      "must_have_skills": ["Python", "Kubernetes"],
+      "nice_to_have_skills": ["AWS"],
+      "experience_years": "5+ years",
+      "location_constraints": ["Remote"]
+    },
+    "candidate_evidence": {
+      "verified_skills": ["Python"],
+      "roles": ["Senior Backend Engineer at Acme (2021-2024)"],
+      "metrics": ["Reduced latency by 40%"],
+      "projects": []
+    },
+    "tailor_responses": [
+      {
+        "summary": "Senior Backend Engineer with experience building Python services and managing Kubernetes clusters at Acme (2021-2024).",
+        "tailored_bullets": [
+          "Built Python services at Acme, reducing latency by 40%.",
+          "Managed Kubernetes clusters at Acme for 2 years, cutting deploy time by 30%."
+        ],
+        "ats_keywords_added": ["Python", "Kubernetes"]
+      }
+    ],
+    "critic_responses": [
+      {
+        "passed": true,
+        "fabricated_claims": [],
+        "feedback": "All claims are grounded in the verified evidence."
+      }
+    ]
+  },
+  "clarification": {
+    "response": {
+      "confirmed_skills": ["Kubernetes"],
+      "notes": ["Managed Kubernetes clusters at Acme for 2 years, cutting deploy time by 30%"]
+    },
+    "expected_critical_gaps": ["Kubernetes"],
+    "expected_question_count": 1
+  },
+  "expected": {
+    "status": "completed",
+    "awaiting_clarification": false,
+    "clarified": true,
+    "min_match_score": 80,
+    "retry_count": 0,
+    "critic_passed": true,
+    "verified_skills": ["Python", "Kubernetes"],
+    "project_note": "Candidate confirmation: Managed Kubernetes clusters at Acme for 2 years, cutting deploy time by 30%",
+    "tailored_summary": "Senior Backend Engineer with experience building Python services and managing Kubernetes clusters at Acme (2021-2024).",
+    "tailored_bullets": [
+      "Built Python services at Acme, reducing latency by 40%.",
+      "Managed Kubernetes clusters at Acme for 2 years, cutting deploy time by 30%."
+    ]
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "name": "clean_pass",
+  "description": "Candidate evidence covers every requirement; first tailored output is grounded and the critic passes it.",
+  "job_description": "Backend Engineer (Remote). Must have Python and PostgreSQL. Nice to have Docker. 3+ years of experience.",
+  "resume_text": "Backend Engineer at Acme (2021-2024)\n- Built Python APIs backed by PostgreSQL.\n- Used Docker for backend services.\n- Reduced response time by 40%.",
+  "llm": {
+    "parsed_jd": {
+      "role_title": "Backend Engineer",
+      "must_have_skills": ["Python", "PostgreSQL"],
+      "nice_to_have_skills": ["Docker"],
+      "experience_years": "3+ years",
+      "location_constraints": ["Remote"]
+    },
+    "candidate_evidence": {
+      "verified_skills": ["Python", "PostgreSQL", "Docker"],
+      "roles": ["Backend Engineer at Acme (2021-2024)"],
+      "metrics": ["Reduced response time by 40%"],
+      "projects": []
+    },
+    "tailor_responses": [
+      {
+        "summary": "Backend Engineer with experience building Python APIs on PostgreSQL at Acme (2021-2024).",
+        "tailored_bullets": [
+          "Built Python APIs backed by PostgreSQL at Acme.",
+          "Used Docker for backend services at Acme.",
+          "Reduced response time by 40%."
+        ],
+        "ats_keywords_added": ["Python", "PostgreSQL", "Docker"]
+      }
+    ],
+    "critic_responses": [
+      {
+        "passed": true,
+        "fabricated_claims": [],
+        "feedback": "All claims are grounded in the verified evidence."
+      }
+    ]
+  },
+  "expected": {
+    "status": "completed",
+    "awaiting_clarification": false,
+    "match_score": 100,
+    "retry_count": 0,
+    "critic_passed": true,
+    "tailored_summary": "Backend Engineer with experience building Python APIs on PostgreSQL at Acme (2021-2024).",
+    "tailored_bullets": [
+      "Built Python APIs backed by PostgreSQL at Acme.",
+      "Used Docker for backend services at Acme.",
+      "Reduced response time by 40%."
+    ],
+    "ats_keywords_added": ["Python", "PostgreSQL", "Docker"]
+  }
+}

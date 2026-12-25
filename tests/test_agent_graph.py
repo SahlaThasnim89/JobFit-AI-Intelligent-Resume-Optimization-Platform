@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter, defaultdict
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -332,3 +334,107 @@ def test_trace_span_is_noop_without_langfuse_key(monkeypatch: pytest.MonkeyPatch
 def test_extract_json_object_handles_fences_and_prose() -> None:
     assert ag._extract_json_object('```json\n{"role_title": "X"}\n```') == {"role_title": "X"}
     assert ag._extract_json_object('Here: {"a": {"b": 2}} done') == {"a": {"b": 2}}
+
+
+# --------------------------------------------------------------------------- #
+# Golden-set tests (mocked LLM fixtures in tests/golden/*.json)
+# --------------------------------------------------------------------------- #
+
+GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
+
+
+def _load_golden(name: str) -> dict[str, Any]:
+    return json.loads((GOLDEN_DIR / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def _golden_llm(
+    monkeypatch: pytest.MonkeyPatch, case: dict[str, Any]
+) -> tuple[Counter[str], dict[str, list[str]]]:
+    llm = case["llm"]
+    return _fake_llm(
+        monkeypatch,
+        jd=ParsedJD.model_validate(llm["parsed_jd"]),
+        evidence=CandidateEvidence.model_validate(llm["candidate_evidence"]),
+        tailor=[TailoredResumeOutput.model_validate(item) for item in llm["tailor_responses"]],
+        critic=[CriticVerdict.model_validate(item) for item in llm["critic_responses"]],
+    )
+
+
+async def test_golden_clean_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    case = _load_golden("clean_pass")
+    calls, _ = _golden_llm(monkeypatch, case)
+    expected = case["expected"]
+
+    result = await ag.run_resume_agent(case["job_description"], case["resume_text"])
+
+    assert result["status"] == expected["status"]
+    assert result["awaiting_clarification"] == expected["awaiting_clarification"]
+    assert result["gap_analysis"]["match_score"] == expected["match_score"]
+    assert result["retry_count"] == expected["retry_count"]
+    assert result["critic_verdict"]["passed"] == expected["critic_passed"]
+    assert result["tailored_resume"]["summary"] == expected["tailored_summary"]
+    assert result["tailored_resume"]["tailored_bullets"] == expected["tailored_bullets"]
+    assert result["tailored_resume"]["ats_keywords_added"] == expected["ats_keywords_added"]
+    assert calls["TailoredResumeOutput"] == 1
+    assert calls["CriticVerdict"] == 1
+
+
+async def test_golden_critic_catches_hallucinated_skill_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _load_golden("hallucination_retry")
+    calls, prompts = _golden_llm(monkeypatch, case)
+    expected = case["expected"]
+
+    result = await ag.run_resume_agent(case["job_description"], case["resume_text"])
+
+    assert result["status"] == expected["status"]
+    assert result["awaiting_clarification"] == expected["awaiting_clarification"]
+    assert result["retry_count"] == expected["retry_count"]
+    assert result["critic_verdict"]["passed"] == expected["critic_passed"]
+    assert result["tailored_resume"]["summary"] == expected["tailored_summary"]
+    assert result["tailored_resume"]["tailored_bullets"] == expected["tailored_bullets"]
+    assert result["tailored_resume"]["ats_keywords_added"] == expected["ats_keywords_added"]
+    assert calls["TailoredResumeOutput"] == expected["tailor_calls"]
+    assert calls["CriticVerdict"] == expected["critic_calls"]
+    # The retry prompt must carry the critic's fabricated-claim feedback.
+    assert expected["feedback_substring"] in prompts["TailoredResumeOutput"][1]
+
+
+async def test_golden_hitl_interrupt_pause_and_resume(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _load_golden("hitl_interrupt_resume")
+    calls, _ = _golden_llm(monkeypatch, case)
+    clarification = case["clarification"]
+    expected = case["expected"]
+
+    paused = await ag.run_resume_agent(case["job_description"], case["resume_text"])
+
+    assert paused["awaiting_clarification"] is True
+    assert paused["status"] == "awaiting_clarification"
+    assert paused["critical_gaps"] == clarification["expected_critical_gaps"]
+    assert len(paused["clarification"]["questions"]) == clarification["expected_question_count"]
+    assert calls["TailoredResumeOutput"] == 0
+    assert calls["CriticVerdict"] == 0
+
+    resumed = await ag.resume_agent_with_clarification(
+        paused["thread_id"], clarification["response"]
+    )
+
+    assert resumed["status"] == expected["status"]
+    assert resumed["awaiting_clarification"] == expected["awaiting_clarification"]
+    assert resumed["clarified"] == expected["clarified"]
+    assert resumed["critical_gaps"] == []
+    assert resumed["gap_analysis"]["match_score"] >= expected["min_match_score"]
+    assert resumed["retry_count"] == expected["retry_count"]
+    assert resumed["critic_verdict"]["passed"] == expected["critic_passed"]
+    assert resumed["candidate_evidence"]["verified_skills"] == expected["verified_skills"]
+    assert expected["project_note"] in resumed["candidate_evidence"]["projects"]
+    assert resumed["tailored_resume"]["summary"] == expected["tailored_summary"]
+    assert resumed["tailored_resume"]["tailored_bullets"] == expected["tailored_bullets"]
+    # Resuming from interrupt must not re-run parse_inputs.
+    assert calls["ParsedJD"] == 1
+    assert calls["CandidateEvidence"] == 1
+    assert calls["TailoredResumeOutput"] == 1
+    assert calls["CriticVerdict"] == 1
