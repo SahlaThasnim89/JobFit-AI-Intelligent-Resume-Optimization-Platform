@@ -628,6 +628,26 @@ def _critic_user_prompt(
 # --------------------------------------------------------------------------- #
 
 
+async def extract_candidate_evidence(resume_text: str) -> CandidateEvidence:
+    """Parse resume text into strict CandidateEvidence using the shared evidence prompt."""
+    text = (resume_text or "").strip()
+    if not text:
+        raise ValueError("resume_text is required")
+    with trace_span(
+        "extract_candidate_evidence", input={"resume_chars": len(text)}
+    ) as span:
+        evidence = await call_structured(
+            CandidateEvidence,
+            system=EVIDENCE_SYSTEM,
+            user=_resume_user_prompt(text),
+            temperature=0.0,
+            max_tokens=2048,
+            span_name="llm_extract_evidence",
+        )
+        _span_update(span, output=evidence.model_dump())
+    return evidence
+
+
 class AgentState(TypedDict, total=False):
     job_description: str
     resume_text: str
@@ -646,36 +666,50 @@ class AgentState(TypedDict, total=False):
 
 
 async def parse_inputs(state: AgentState) -> AgentState:
-    """Extract strict ParsedJD and CandidateEvidence via structured JSON outputs."""
+    """Extract strict ParsedJD and CandidateEvidence via structured JSON outputs.
+
+    When ``candidate_evidence`` is already present in the state (for example from
+    the stored Master Candidate Profile), it is validated and reused instead of
+    re-parsing resume text.
+    """
     jd_text = (state.get("job_description") or "").strip()
     resume_text = (state.get("resume_text") or "").strip()
+    precomputed = state.get("candidate_evidence") or None
     if not jd_text:
         raise ValueError("job_description is required")
-    if not resume_text:
-        raise ValueError("resume_text is required")
+    if precomputed is None and not resume_text:
+        raise ValueError("resume_text or candidate_evidence is required")
 
     with trace_span(
         "parse_inputs",
         input={"job_description_chars": len(jd_text), "resume_chars": len(resume_text)},
     ) as span:
-        parsed_jd, evidence = await asyncio.gather(
-            call_structured(
+        if precomputed is not None:
+            evidence = (
+                precomputed
+                if isinstance(precomputed, CandidateEvidence)
+                else CandidateEvidence.model_validate(precomputed)
+            )
+            parsed_jd = await call_structured(
                 ParsedJD,
                 system=PARSED_JD_SYSTEM,
                 user=_jd_user_prompt(jd_text),
                 temperature=0.0,
                 max_tokens=1536,
                 span_name="llm_parse_jd",
-            ),
-            call_structured(
-                CandidateEvidence,
-                system=EVIDENCE_SYSTEM,
-                user=_resume_user_prompt(resume_text),
-                temperature=0.0,
-                max_tokens=2048,
-                span_name="llm_extract_evidence",
-            ),
-        )
+            )
+        else:
+            parsed_jd, evidence = await asyncio.gather(
+                call_structured(
+                    ParsedJD,
+                    system=PARSED_JD_SYSTEM,
+                    user=_jd_user_prompt(jd_text),
+                    temperature=0.0,
+                    max_tokens=1536,
+                    span_name="llm_parse_jd",
+                ),
+                extract_candidate_evidence(resume_text),
+            )
         _span_update(
             span,
             output={
@@ -1072,15 +1106,35 @@ def _summarize_result(result: dict[str, Any], thread_id: str) -> dict[str, Any]:
 
 async def run_resume_agent(
     job_description: str,
-    resume_text: str,
+    resume_text: str | None = None,
     *,
+    candidate_evidence: CandidateEvidence | dict[str, Any] | None = None,
     thread_id: str | None = None,
 ) -> dict[str, Any]:
-    """Run the agent graph from the start for a new (or supplied) thread id."""
+    """Run the agent graph from the start for a new (or supplied) thread id.
+
+    Provide either ``resume_text`` or pre-parsed ``candidate_evidence`` (e.g. from
+    the stored Master Candidate Profile).
+    """
+    if not (job_description or "").strip():
+        raise ValueError("job_description is required")
+    initial_state: dict[str, Any] = {"job_description": job_description}
+    if resume_text and resume_text.strip():
+        initial_state["resume_text"] = resume_text
+    if candidate_evidence is not None:
+        evidence = (
+            candidate_evidence
+            if isinstance(candidate_evidence, CandidateEvidence)
+            else CandidateEvidence.model_validate(candidate_evidence)
+        )
+        initial_state["candidate_evidence"] = evidence.model_dump()
+    if "resume_text" not in initial_state and "candidate_evidence" not in initial_state:
+        raise ValueError("resume_text or candidate_evidence is required")
+
     thread_id = thread_id or uuid.uuid4().hex
     graph = await get_checkpointer_graph()
     result = await graph.ainvoke(
-        {"job_description": job_description, "resume_text": resume_text},
+        initial_state,
         config=_thread_config(thread_id),
     )
     return _summarize_result(result, thread_id)
@@ -1099,16 +1153,32 @@ async def resume_agent_with_clarification(
     return _summarize_result(result, thread_id)
 
 
-async def analyze_job_fit(job_description: str, resume_text: str) -> dict[str, Any]:
-    """Run input parsing + deterministic gap analysis without resume generation."""
+async def analyze_job_fit(
+    job_description: str,
+    resume_text: str | None = None,
+    *,
+    candidate_evidence: CandidateEvidence | dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run input parsing + deterministic gap analysis without resume generation.
+
+    Provide either ``resume_text`` or pre-parsed ``candidate_evidence``.
+    """
     if not (job_description or "").strip():
         raise ValueError("job_description is required")
-    if not (resume_text or "").strip():
-        raise ValueError("resume_text is required")
+    initial_state: dict[str, Any] = {"job_description": job_description}
+    if resume_text and resume_text.strip():
+        initial_state["resume_text"] = resume_text
+    if candidate_evidence is not None:
+        evidence = (
+            candidate_evidence
+            if isinstance(candidate_evidence, CandidateEvidence)
+            else CandidateEvidence.model_validate(candidate_evidence)
+        )
+        initial_state["candidate_evidence"] = evidence.model_dump()
+    if "resume_text" not in initial_state and "candidate_evidence" not in initial_state:
+        raise ValueError("resume_text or candidate_evidence is required")
 
-    parsed_state = await parse_inputs(
-        {"job_description": job_description, "resume_text": resume_text}
-    )
+    parsed_state = await parse_inputs(initial_state)
     gap_state = await analyze_gaps(parsed_state)
     gap = gap_state["gap_analysis"]
 
@@ -1152,6 +1222,7 @@ __all__ = [
     "call_structured",
     "close_agent_checkpointer",
     "critic_verify",
+    "extract_candidate_evidence",
     "get_checkpointer_graph",
     "get_llm_providers",
     "get_thread_snapshot",

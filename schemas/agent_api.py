@@ -2,18 +2,42 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Self
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 
 class _RequestModel(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
-class TailorStartRequest(_RequestModel):
-    job_description: str = Field(min_length=1, description="Full job description text.")
-    resume_text: str = Field(min_length=1, description="Candidate resume text.")
+class _JobTargetRequest(_RequestModel):
+    job_description: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Full job description text. Provide this or job_url.",
+    )
+    job_url: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Job posting URL scraped with Playwright. Provide this or job_description.",
+    )
+    resume_text: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Candidate resume text. When omitted, the stored Master Candidate Profile is used."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _require_job_source(self) -> Self:
+        if not self.job_description and not self.job_url:
+            raise ValueError("Either job_description or job_url is required")
+        return self
+
+
+class TailorStartRequest(_JobTargetRequest):
     thread_id: str | None = Field(
         default=None,
         min_length=1,
@@ -30,8 +54,38 @@ class TailorResumeRequest(_RequestModel):
             "{'confirmed_skills': [...], 'answers': {skill: answer}, 'notes': [...]}."
         ),
     )
+    save_to_profile: bool = Field(
+        default=True,
+        description=(
+            "When true, confirmed HITL skills/notes are merged back into the stored "
+            "Master Candidate Profile."
+        ),
+    )
 
 
-class AnalyzeFitRequest(_RequestModel):
-    job_description: str = Field(min_length=1, description="Full job description text.")
-    resume_text: str = Field(min_length=1, description="Candidate resume text.")
+class AnalyzeFitRequest(_JobTargetRequest):
+    pass
+
+
+class ProfilePostRequest(_RequestModel):
+    resume_text: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Resume text to parse into CandidateEvidence and store as raw_resume_text.",
+    )
+    verified_skills: list[str] | None = Field(
+        default=None, description="Manual verified skills to merge into the profile."
+    )
+    roles: list[str] | None = Field(default=None, description="Manual roles to merge.")
+    metrics: list[str] | None = Field(default=None, description="Manual metrics to merge.")
+    projects: list[str] | None = Field(default=None, description="Manual projects to merge.")
+
+    @model_validator(mode="after")
+    def _require_profile_input(self) -> Self:
+        manual_fields = (self.verified_skills, self.roles, self.metrics, self.projects)
+        if self.resume_text is None and all(value is None for value in manual_fields):
+            raise ValueError(
+                "Provide resume_text and/or at least one of "
+                "verified_skills, roles, metrics, projects"
+            )
+        return self

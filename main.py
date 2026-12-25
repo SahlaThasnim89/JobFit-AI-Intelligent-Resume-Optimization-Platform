@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from db.session import engine
+from models import candidate_profile_model  # noqa: F401  (registers CandidateProfile table)
 from models.job_model import Base
 from routes.agent_routes import router as agent_router
 from routes.job_route import router

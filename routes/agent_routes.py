@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, NoReturn
+from typing import Annotated, Any, NoReturn
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, File, HTTPException, UploadFile, status
 
-from schemas.agent_api import AnalyzeFitRequest, TailorResumeRequest, TailorStartRequest
+from schemas.agent_api import (
+    AnalyzeFitRequest,
+    ProfilePostRequest,
+    TailorResumeRequest,
+    TailorStartRequest,
+)
+from schemas.agent_schemas import CandidateEvidence
 from services import agent_graph as agent_service
+from services import profile_service
 from services.agent_graph import AgentLLMError
+from services.job_input import resolve_job_description
+from utils.resume_extractor import extract_resume_text_async
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +33,7 @@ def _raise_http(exc: Exception, action: str) -> NoReturn:
         ) from exc
     if isinstance(exc, ValueError):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
     logger.exception("Agent request '%s' failed", action)
@@ -34,13 +43,76 @@ def _raise_http(exc: Exception, action: str) -> NoReturn:
     ) from exc
 
 
+@router.post("/profile/upload")
+async def upload_profile(file: Annotated[UploadFile, File()]) -> dict[str, Any]:
+    """Upload a .pdf, .docx, or .txt resume to create/update the Master Candidate Profile."""
+    try:
+        content = await file.read()
+        text = await extract_resume_text_async(file.filename, content)
+        evidence = await agent_service.extract_candidate_evidence(text)
+        return await profile_service.upsert_profile(
+            resume_text=text,
+            parsed_evidence=evidence,
+        )
+    except Exception as exc:
+        _raise_http(exc, "profile/upload")
+
+
+@router.post("/profile")
+async def save_profile(payload: ProfilePostRequest) -> dict[str, Any]:
+    """Create/update the Master Candidate Profile from resume text and/or manual fields."""
+    try:
+        parsed_evidence = None
+        if payload.resume_text:
+            parsed_evidence = await agent_service.extract_candidate_evidence(
+                payload.resume_text
+            )
+        manual = {
+            "verified_skills": payload.verified_skills,
+            "roles": payload.roles,
+            "metrics": payload.metrics,
+            "projects": payload.projects,
+        }
+        return await profile_service.upsert_profile(
+            resume_text=payload.resume_text,
+            parsed_evidence=parsed_evidence,
+            manual=manual,
+        )
+    except Exception as exc:
+        _raise_http(exc, "profile/save")
+
+
+@router.get("/profile")
+async def get_profile() -> dict[str, Any]:
+    """Return the stored Master Candidate Profile (404 when not created yet)."""
+    try:
+        profile = await profile_service.get_profile()
+        if profile is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Candidate profile has not been created yet",
+            )
+        return profile
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_http(exc, "profile/get")
+
+
 @router.post("/tailor/start")
 async def tailor_start(payload: TailorStartRequest) -> dict[str, Any]:
     """Run tailoring up to the HITL clarification interrupt or completion."""
     try:
+        job_description = await resolve_job_description(
+            payload.job_description, payload.job_url
+        )
+        resume_text, evidence = await profile_service.resolve_candidate_input(
+            payload.resume_text
+        )
         return await agent_service.run_resume_agent(
-            payload.job_description,
-            payload.resume_text,
+            job_description,
+            resume_text,
+            candidate_evidence=evidence,
             thread_id=payload.thread_id,
         )
     except Exception as exc:
@@ -62,9 +134,14 @@ async def tailor_resume(payload: TailorResumeRequest) -> dict[str, Any]:
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Thread '{payload.thread_id}' is not awaiting clarification",
             )
-        return await agent_service.resume_agent_with_clarification(
+        result = await agent_service.resume_agent_with_clarification(
             payload.thread_id, payload.clarification
         )
+        if payload.save_to_profile and result.get("candidate_evidence"):
+            await profile_service.merge_evidence_into_profile(
+                CandidateEvidence.model_validate(result["candidate_evidence"])
+            )
+        return result
     except HTTPException:
         raise
     except Exception as exc:
@@ -75,6 +152,16 @@ async def tailor_resume(payload: TailorResumeRequest) -> dict[str, Any]:
 async def analyze_fit(payload: AnalyzeFitRequest) -> dict[str, Any]:
     """Analyze resume/JD fit with deterministic scoring (no resume generation)."""
     try:
-        return await agent_service.analyze_job_fit(payload.job_description, payload.resume_text)
+        job_description = await resolve_job_description(
+            payload.job_description, payload.job_url
+        )
+        resume_text, evidence = await profile_service.resolve_candidate_input(
+            payload.resume_text
+        )
+        return await agent_service.analyze_job_fit(
+            job_description,
+            resume_text,
+            candidate_evidence=evidence,
+        )
     except Exception as exc:
         _raise_http(exc, "analyze-fit")

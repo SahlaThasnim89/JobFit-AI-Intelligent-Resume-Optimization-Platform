@@ -16,6 +16,8 @@ from dotenv import load_dotenv
 from mcp.server.mcpserver import MCPServer
 
 from services import agent_graph as agent
+from services import profile_service
+from services.job_input import resolve_job_description
 
 load_dotenv()
 
@@ -23,21 +25,34 @@ mcp = MCPServer(
     name="jobfit-ai",
     instructions=(
         "JobFit-AI analyzes resume-to-job fit and produces grounded, claim-checked resume "
-        "content. When tailor_resume_grounded returns status 'awaiting_clarification', ask "
-        "the user the returned questions and call the tool again with the same thread_id "
-        "plus clarification and/or confirmed_skills."
+        "content. The Master Candidate Profile can be stored once and reused by omitting "
+        "resume_text. When tailor_resume_grounded returns status 'awaiting_clarification', "
+        "ask the user the returned questions and call the tool again with the same "
+        "thread_id plus clarification and/or confirmed_skills."
     ),
 )
 
 
 @mcp.tool()
-async def analyze_job_fit(job_description: str, resume_text: str) -> dict[str, Any]:
-    """Analyze how well a resume fits a job description.
+async def analyze_job_fit(
+    job_description: str = "",
+    resume_text: str = "",
+    job_url: str | None = None,
+) -> dict[str, Any]:
+    """Analyze how well a resume fits a job description or job URL.
 
-    Returns deterministic keyword and semantic match scores, matched/missing skills,
-    critical must-have gaps, clarifying questions, and structured JD/resume evidence.
+    Provide job_description text or a job_url to scrape. Omit resume_text to use the
+    stored Master Candidate Profile. Returns deterministic keyword and semantic match
+    scores, matched/missing skills, critical must-have gaps, clarifying questions, and
+    structured JD/resume evidence.
     """
-    return await agent.analyze_job_fit(job_description, resume_text)
+    resolved_job = await resolve_job_description(job_description, job_url)
+    text, evidence = await profile_service.resolve_candidate_input(resume_text)
+    return await agent.analyze_job_fit(
+        resolved_job,
+        text,
+        candidate_evidence=evidence,
+    )
 
 
 @mcp.tool()
@@ -47,15 +62,19 @@ async def tailor_resume_grounded(
     thread_id: str | None = None,
     clarification: str | None = None,
     confirmed_skills: list[str] | None = None,
+    job_url: str | None = None,
+    save_to_profile: bool = True,
 ) -> dict[str, Any]:
-    """Create a grounded, claim-checked tailored resume for a job description.
+    """Create a grounded, claim-checked tailored resume for a job description or URL.
 
-    Step 1: call with job_description + resume_text (and optional thread_id). If must-have
-    skills lack evidence, the result has status 'awaiting_clarification' with questions.
+    Step 1: call with job_description or job_url (and optional resume_text / thread_id).
+    Omit resume_text to use the stored Master Candidate Profile. If must-have skills lack
+    evidence, the result has status 'awaiting_clarification' with questions.
     Step 2: ask the user, then call again with the same thread_id and either clarification
     (free text, e.g. 'I used Kubernetes at Acme for 2 years' or 'skip') and/or
-    confirmed_skills (skills the user says they have). Returns tailored summary, bullets,
-    ATS keywords, scores, and the critic verdict.
+    confirmed_skills (skills the user says they have). With save_to_profile=True the
+    confirmed evidence is merged back into the stored profile. Returns tailored summary,
+    bullets, ATS keywords, scores, and the critic verdict.
     """
     resuming = clarification is not None or confirmed_skills is not None
     if resuming:
@@ -78,11 +97,21 @@ async def tailor_resume_grounded(
             payload = {"confirmed_skills": confirmed_skills, "notes": notes}
         else:
             payload = clarification
-        return await agent.resume_agent_with_clarification(thread_id, payload)
+        result = await agent.resume_agent_with_clarification(thread_id, payload)
+        if save_to_profile and result.get("candidate_evidence"):
+            await profile_service.merge_evidence_into_profile(
+                result["candidate_evidence"]
+            )
+        return result
 
-    if not (job_description or "").strip() or not (resume_text or "").strip():
-        raise ValueError("job_description and resume_text are required to start a run")
-    return await agent.run_resume_agent(job_description, resume_text, thread_id=thread_id)
+    resolved_job = await resolve_job_description(job_description, job_url)
+    text, evidence = await profile_service.resolve_candidate_input(resume_text)
+    return await agent.run_resume_agent(
+        resolved_job,
+        text,
+        candidate_evidence=evidence,
+        thread_id=thread_id,
+    )
 
 
 def main() -> None:
