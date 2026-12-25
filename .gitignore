@@ -1,5 +1,37 @@
+# Python bytecode & tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
 venv/
 .venv/
-__pycache__/
-*.pyc
+
+# Local databases
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Secrets & environment
 .env
+.env.*
+!.env.example
+
+# Generated artifacts (resumes / PDFs)
+*.pdf
+generated/
+output/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
