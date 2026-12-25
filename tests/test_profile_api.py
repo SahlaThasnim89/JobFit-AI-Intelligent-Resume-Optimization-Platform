@@ -14,6 +14,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 import services.agent_graph as ag
+import services.job_input as job_input
 from routes.agent_routes import router as agent_router
 from schemas.agent_schemas import (
     CandidateEvidence,
@@ -106,6 +107,13 @@ def _fake_llm(
 
     monkeypatch.setattr(ag, "call_structured", fake_call_structured)
     return calls
+
+
+def _fail_fast_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def failing_fetch(url: str) -> str:
+        raise RuntimeError("fast HTTP path disabled in test")
+
+    monkeypatch.setattr(job_input, "_httpx_get_text", failing_fetch)
 
 
 def _make_pdf_bytes(text: str) -> bytes:
@@ -305,15 +313,20 @@ async def test_analyze_fit_uses_profile_and_job_url(
 ) -> None:
     calls = _fake_llm(monkeypatch, jd=_jd(["Python", "Kubernetes"]))
     scraped: list[str] = []
+    description = (
+        "Backend Engineer role. Must have Python and Kubernetes experience. "
+        "You will build and operate reliable backend services with a remote team."
+    )
 
     async def fake_scrape(url: str) -> dict[str, str]:
         scraped.append(url)
         return {
             "title": "Backend Engineer",
             "company": "Acme",
-            "description": "Backend Engineer. Must have Python and Kubernetes.",
+            "description": description,
         }
 
+    _fail_fast_http(monkeypatch)
     monkeypatch.setattr(job_scraper, "extract_job_from_url", fake_scrape)
 
     async with _client() as client:
@@ -365,6 +378,7 @@ async def test_job_url_scrape_failure_returns_422(monkeypatch: pytest.MonkeyPatc
     async def failing_scrape(url: str) -> dict[str, str]:
         raise RuntimeError("scraper timeout")
 
+    _fail_fast_http(monkeypatch)
     monkeypatch.setattr(job_scraper, "extract_job_from_url", failing_scrape)
     async with _client() as client:
         resp = await client.post(
@@ -372,7 +386,145 @@ async def test_job_url_scrape_failure_returns_422(monkeypatch: pytest.MonkeyPatc
             json={"job_url": "https://example.com/jobs/1", "resume_text": "RESUME"},
         )
     assert resp.status_code == 422
-    assert "Could not scrape job URL" in resp.json()["detail"]
+    assert "Could not extract a usable job description from job_url" in resp.json()["detail"]
+
+
+def test_extract_text_from_html_prefers_jsonld_job_posting() -> None:
+    html = (
+        '<html><head><script type="application/ld+json">'
+        '{"@type": "JobPosting", "description": "<p>Python and PostgreSQL role.</p>"}'
+        "</script></head><body><nav>Sign in</nav><main>Menu text.</main></body></html>"
+    )
+    assert job_input.extract_text_from_html(html) == "Python and PostgreSQL role."
+
+
+async def test_job_url_uses_fast_httpx_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _fake_llm(
+        monkeypatch,
+        jd=_jd(["Python", "PostgreSQL"]),
+        evidence=_evidence(["Python", "PostgreSQL"]),
+    )
+    html = (
+        "<html><body><nav>Sign in</nav><main><h1>Backend Engineer</h1>"
+        "<p>We are hiring a Backend Engineer with strong Python and PostgreSQL "
+        "experience to build reliable APIs and own production services in a remote team.</p>"
+        "</main></body></html>"
+    )
+    fallback_calls: list[str] = []
+
+    async def fake_fetch(url: str) -> str:
+        assert url == "https://example.com/jobs/42"
+        return html
+
+    async def fail_fallback(url: str) -> dict[str, str]:
+        fallback_calls.append(url)
+        raise AssertionError("Playwright fallback should not be called")
+
+    monkeypatch.setattr(job_input, "_httpx_get_text", fake_fetch)
+    monkeypatch.setattr(job_scraper, "extract_job_from_url", fail_fallback)
+
+    async with _client() as client:
+        resp = await client.post(
+            "/api/v2/analyze-fit",
+            json={
+                "job_url": "https://example.com/jobs/42",
+                "resume_text": "Backend Engineer. Python and PostgreSQL.",
+            },
+        )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "completed"
+    assert fallback_calls == []
+    assert calls["ParsedJD"] == 1
+
+
+async def test_job_url_login_wall_falls_back_to_playwright(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_llm(
+        monkeypatch,
+        jd=_jd(["Python", "PostgreSQL"]),
+        evidence=_evidence(["Python", "PostgreSQL"]),
+    )
+    fallback_calls: list[str] = []
+    valid_description = (
+        "Backend Engineer role. Must have Python and PostgreSQL experience. "
+        "You will build reliable APIs, own production services, and work with a remote team."
+    )
+
+    async def login_wall(url: str) -> str:
+        return (
+            "<html><body><main>Sign in to continue to view this job. "
+            "Join now to view.</main></body></html>"
+        )
+
+    async def fake_fallback(url: str) -> dict[str, str]:
+        fallback_calls.append(url)
+        return {
+            "title": "Backend Engineer",
+            "company": "Acme",
+            "description": valid_description,
+        }
+
+    monkeypatch.setattr(job_input, "_httpx_get_text", login_wall)
+    monkeypatch.setattr(job_scraper, "extract_job_from_url", fake_fallback)
+
+    async with _client() as client:
+        resp = await client.post(
+            "/api/v2/analyze-fit",
+            json={
+                "job_url": "https://example.com/jobs/7",
+                "resume_text": "Backend Engineer. Python and PostgreSQL.",
+            },
+        )
+    assert resp.status_code == 200
+    assert fallback_calls == ["https://example.com/jobs/7"]
+
+
+async def test_job_url_login_walled_or_empty_returns_clear_422(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def login_wall(url: str) -> str:
+        return "<html><body>Sign in to continue. Join now to view.</body></html>"
+
+    async def empty_fallback(url: str) -> dict[str, str]:
+        return {"description": "   "}
+
+    monkeypatch.setattr(job_input, "_httpx_get_text", login_wall)
+    monkeypatch.setattr(job_scraper, "extract_job_from_url", empty_fallback)
+
+    async with _client() as client:
+        resp = await client.post(
+            "/api/v2/analyze-fit",
+            json={"job_url": "https://example.com/jobs/9", "resume_text": "RESUME"},
+        )
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert "Could not extract a usable job description from job_url" in detail
+    assert "login-walled" in detail
+    assert "empty content" in detail
+
+
+async def test_job_description_and_job_url_are_mutually_exclusive() -> None:
+    payload = {
+        "job_description": "JD text",
+        "job_url": "https://example.com/jobs/1",
+        "resume_text": "RESUME",
+    }
+    async with _client() as client:
+        analyze = await client.post("/api/v2/analyze-fit", json=payload)
+        tailor = await client.post("/api/v2/tailor/start", json=payload)
+    assert analyze.status_code == 422
+    assert tailor.status_code == 422
+    assert "exactly one of job_description or job_url" in analyze.text.lower()
+
+    import mcp_server
+
+    with pytest.raises(ValueError, match="either job_description or job_url"):
+        await mcp_server.analyze_job_fit(
+            job_description="JD text",
+            job_url="https://example.com/jobs/1",
+            resume_text="RESUME",
+        )
 
 
 async def test_tailor_with_profile_and_job_url_merges_confirmation_into_profile(
@@ -384,14 +536,19 @@ async def test_tailor_with_profile_and_job_url_merges_confirmation_into_profile(
         tailor=[_tailored()],
         critic=[_passed()],
     )
+    description = (
+        "Backend Engineer role. Must have Python and Kubernetes experience. "
+        "You will build and operate reliable backend services with a remote team."
+    )
 
     async def fake_scrape(url: str) -> dict[str, str]:
         return {
             "title": "Backend Engineer",
             "company": "Acme",
-            "description": "Backend Engineer. Must have Python and Kubernetes.",
+            "description": description,
         }
 
+    _fail_fast_http(monkeypatch)
     monkeypatch.setattr(job_scraper, "extract_job_from_url", fake_scrape)
 
     async with _client() as client:

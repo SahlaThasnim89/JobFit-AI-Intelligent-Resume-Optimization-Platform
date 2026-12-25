@@ -208,7 +208,7 @@ Providers are tried in order: DeepSeek -> Groq -> generic fallback. If no provid
 ### Agent API (`/api/v2`)
 
 Common error responses:
-- **422** - request validation failed (e.g. missing `job_description`/`job_url`, missing `clarification`, unsupported/empty resume file, invalid manual evidence, or no `resume_text` and no stored Master Candidate Profile).
+- **422** - request validation failed (e.g. both or neither of `job_description`/`job_url`, missing `clarification`, unsupported/empty resume file, invalid manual evidence, no `resume_text` and no stored Master Candidate Profile, or `job_url` scraping failed / returned empty / login-walled content).
 - **404** - `thread_id` not found (resume endpoint) or profile not created yet (`GET /api/v2/profile`).
 - **409** - thread exists but is not awaiting clarification.
 - **503** - LLM provider missing/unavailable (`AgentLLMError`).
@@ -265,7 +265,7 @@ Returns the stored profile (same shape as above) or **404** if it has not been c
 
 #### `POST /api/v2/analyze-fit`
 
-Analyzes resume/JD fit with deterministic scoring only (no resume generation). Provide `job_description` text **or** `job_url` (scraped with Playwright via `utils/job_scraper.py`; text wins if both are given). `resume_text` is optional — when omitted, the stored Master Candidate Profile evidence is used directly (no resume LLM re-parse). Returns **422** if neither a job source nor a resume/profile source is available.
+Analyzes resume/JD fit with deterministic scoring only (no resume generation). Provide **exactly one** of `job_description` text or `job_url` (sending both or neither returns **422**). `job_url` is fetched with a fast async `httpx` request — JSON-LD `JobPosting` data is preferred, otherwise readable HTML text is extracted with BeautifulSoup — and falls back to the Playwright scraper in `utils/job_scraper.py` when the fast path fails. Scraping failures, empty pages, and login-walled/anti-bot pages return a clear **422**. `resume_text` is optional — when omitted, the stored Master Candidate Profile evidence is used directly (no resume LLM re-parse). Returns **422** if neither a job source nor a resume/profile source is available.
 
 Request:
 ```json
@@ -313,7 +313,7 @@ Response (example):
 
 #### `POST /api/v2/tailor/start`
 
-Runs the full graph until it either completes or pauses at the HITL interrupt. Provide `job_description` text or `job_url` (or both — text is preferred). `resume_text` is optional; when omitted, the stored Master Candidate Profile evidence is used.
+Runs the full graph until it either completes or pauses at the HITL interrupt. Provide **exactly one** of `job_description` text or `job_url` (both or neither returns 422; `job_url` uses the same fast httpx extraction with Playwright fallback). `resume_text` is optional; when omitted, the stored Master Candidate Profile evidence is used.
 
 Request:
 ```json
@@ -440,7 +440,7 @@ Golden cases in `tests/golden/`:
 | `hallucination_retry.json` | Tailored output invents `AWS` and `Terraform`; critic rejects with fabricated claims and feedback; retry gets the feedback and produces grounded output; `retry_count == 1`. |
 | `hitl_interrupt_resume.json` | Resume lacks must-have `Kubernetes`; graph pauses at `interrupt()` with a clarifying question; resume merges confirmed experience, re-scores, then completes. |
 
-`tests/test_agent_graph.py` also covers bounded critic retries (max 2), skip-clarification flow, deterministic synonym/semantic scoring, provider fallback order, missing-key 503 behavior, Langfuse no-op, and JSON fence parsing. `tests/test_v2_api_and_mcp.py` covers all `/api/v2` routes, status/error mappings, and MCP tool registration/dispatch. `tests/test_checkpointer.py` verifies that HITL threads in `AsyncSqliteSaver` survive a simulated server restart and can be resumed from the persisted SQLite file. `tests/test_profile_api.py` covers manual and resume-based profile creation/merging, real PDF/DOCX/TXT upload extraction, job URL scraping fallback, profile-only fit analysis, `save_to_profile` merging (and opt-out), and input validation errors.
+`tests/test_agent_graph.py` also covers bounded critic retries (max 2), skip-clarification flow, deterministic synonym/semantic scoring, provider fallback order, missing-key 503 behavior, Langfuse no-op, and JSON fence parsing. `tests/test_v2_api_and_mcp.py` covers all `/api/v2` routes, status/error mappings, and MCP tool registration/dispatch. `tests/test_checkpointer.py` verifies that HITL threads in `AsyncSqliteSaver` survive a simulated server restart and can be resumed from the persisted SQLite file. `tests/test_profile_api.py` covers manual and resume-based profile creation/merging, real PDF/DOCX/TXT upload extraction, job URL ingestion (fast httpx path, JSON-LD preference, login-wall-to-Playwright fallback, clear 422 on failed/empty/login-walled pages, mutually exclusive `job_description`/`job_url` validation), profile-only fit analysis, `save_to_profile` merging (and opt-out), and input validation errors.
 
 ---
 
@@ -457,8 +457,8 @@ uv run python mcp_server.py            # stdio transport (default)
 Tools:
 | Tool | Parameters | Description |
 |---|---|---|
-| `analyze_job_fit` | `job_description`, `resume_text`, `job_url` | Deterministic fit analysis (same as `/api/v2/analyze-fit`). Provide description text or a URL; omit `resume_text` to use the stored Master Candidate Profile. Returns match scores, matched/missing items, critical gaps, questions. |
-| `tailor_resume_grounded` | `job_description`, `resume_text`, `thread_id`, `clarification`, `confirmed_skills`, `job_url`, `save_to_profile` | Starts a grounded tailoring run (text or URL; omit `resume_text` to use the stored profile). If it returns `status: "awaiting_clarification"`, ask the user the returned questions, then call again with the same `thread_id` plus `clarification` (free text or `"skip"`) and/or `confirmed_skills`; confirmed evidence is merged back into the profile unless `save_to_profile=False`. |
+| `analyze_job_fit` | `job_description`, `resume_text`, `job_url` | Deterministic fit analysis (same as `/api/v2/analyze-fit`). Provide exactly one of description text or URL (URL uses httpx extraction with Playwright fallback); omit `resume_text` to use the stored Master Candidate Profile. Returns match scores, matched/missing items, critical gaps, questions. |
+| `tailor_resume_grounded` | `job_description`, `resume_text`, `thread_id`, `clarification`, `confirmed_skills`, `job_url`, `save_to_profile` | Starts a grounded tailoring run (exactly one of text or URL; omit `resume_text` to use the stored profile). If it returns `status: "awaiting_clarification"`, ask the user the returned questions, then call again with the same `thread_id` plus `clarification` (free text or `"skip"`) and/or `confirmed_skills`; confirmed evidence is merged back into the profile unless `save_to_profile=False`. |
 
 Client configuration:
 
@@ -538,6 +538,7 @@ docker run --rm -i --env-file .env jobfit-ai python mcp_server.py
 
 - **Legacy compatibility:** existing `Job` model, `jobfit.db`, and `routes/job_route.py` endpoints are untouched. `jobfit.db` is ignored by git and created at runtime (or reused if present); the new `candidate_profiles` table is created alongside `jobs` via `Base.metadata.create_all` (and lazily by the MCP process on first profile access).
 - **Master Candidate Profile:** one profile (`profile_id="default"`) stores `raw_resume_text`, `evidence_json`, and `updated_at`. Uploads accept `.pdf`, `.docx`, and `.txt` (max 10 MB). Manual-only updates merge additively; a `resume_text` submission rebuilds the base evidence from the parsed resume and merges manual fields on top. Fit/tailor requests reuse the stored structured evidence directly instead of re-parsing the resume.
+- **Job URL ingestion:** `job_input.resolve_job_description()` requires exactly one of `job_description` or `job_url`. URLs use a fast async `httpx` fetch with JSON-LD `JobPosting` / BeautifulSoup text extraction, then fall back to the Playwright scraper; empty, login-walled, blocked, or too-short pages fail with a clear 422 `JobScrapeError`.
 - **HITL state:** persisted across restarts in `jobfit.db` via `AsyncSqliteSaver` by default; set `AGENT_CHECKPOINT_BACKEND=memory` for ephemeral in-process state or point `AGENT_CHECKPOINT_DB_PATH` at another SQLite file. See the thread-state note above.
 - **Deterministic scoring:** semantic similarity uses canonicalized tokens, synonym mapping, and fuzzy sequence matching - no embedding model or external call.
 - **Tracing:** Langfuse spans are created for every node and LLM call only when `LANGFUSE_PUBLIC_KEY` is configured; otherwise tracing is a silent no-op.

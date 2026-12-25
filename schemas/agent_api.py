@@ -32,8 +32,8 @@ class _JobTargetRequest(_RequestModel):
 
     @model_validator(mode="after")
     def _require_job_source(self) -> Self:
-        if not self.job_description and not self.job_url:
-            raise ValueError("Either job_description or job_url is required")
+        if bool(self.job_description) == bool(self.job_url):
+            raise ValueError("Provide exactly one of job_description or job_url")
         return self
 
 

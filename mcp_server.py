@@ -41,10 +41,11 @@ async def analyze_job_fit(
 ) -> dict[str, Any]:
     """Analyze how well a resume fits a job description or job URL.
 
-    Provide job_description text or a job_url to scrape. Omit resume_text to use the
-    stored Master Candidate Profile. Returns deterministic keyword and semantic match
-    scores, matched/missing skills, critical must-have gaps, clarifying questions, and
-    structured JD/resume evidence.
+    Provide either job_description text or a job_url (not both); job_url uses fast
+    httpx extraction with a Playwright fallback. Omit resume_text to use the stored
+    Master Candidate Profile. Returns deterministic keyword and semantic match
+    scores, matched/missing skills, critical must-have gaps, clarifying questions,
+    and structured JD/resume evidence.
     """
     resolved_job = await resolve_job_description(job_description, job_url)
     text, evidence = await profile_service.resolve_candidate_input(resume_text)
@@ -67,7 +68,8 @@ async def tailor_resume_grounded(
 ) -> dict[str, Any]:
     """Create a grounded, claim-checked tailored resume for a job description or URL.
 
-    Step 1: call with job_description or job_url (and optional resume_text / thread_id).
+    Step 1: call with job_description or job_url (not both; URL uses fast httpx
+    extraction with a Playwright fallback), and optional resume_text / thread_id.
     Omit resume_text to use the stored Master Candidate Profile. If must-have skills lack
     evidence, the result has status 'awaiting_clarification' with questions.
     Step 2: ask the user, then call again with the same thread_id and either clarification
