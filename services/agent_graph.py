@@ -1040,19 +1040,61 @@ async def resume_agent_with_clarification(
     return _summarize_result(result, thread_id)
 
 
+async def analyze_job_fit(job_description: str, resume_text: str) -> dict[str, Any]:
+    """Run input parsing + deterministic gap analysis without resume generation."""
+    if not (job_description or "").strip():
+        raise ValueError("job_description is required")
+    if not (resume_text or "").strip():
+        raise ValueError("resume_text is required")
+
+    parsed_state = await parse_inputs(
+        {"job_description": job_description, "resume_text": resume_text}
+    )
+    gap_state = await analyze_gaps(parsed_state)
+    gap = gap_state["gap_analysis"]
+
+    return {
+        "status": "completed",
+        "parsed_jd": parsed_state["parsed_jd"],
+        "candidate_evidence": parsed_state["candidate_evidence"],
+        "gap_analysis": gap,
+        "match_score": gap["match_score"],
+        "keyword_score": gap_state["keyword_score"],
+        "semantic_score": gap_state["semantic_score"],
+        "critical_gaps": gap_state["critical_gaps"],
+    }
+
+
+async def get_thread_snapshot(thread_id: str) -> dict[str, Any]:
+    """Inspect a checkpointed thread: existence and pending clarification state."""
+    snapshot = await agent_graph.aget_state(_thread_config(thread_id))
+    interrupts = tuple(getattr(snapshot, "interrupts", ()) or ())
+    clarification: Any = None
+    if interrupts:
+        first_interrupt = interrupts[0]
+        clarification = getattr(first_interrupt, "value", first_interrupt)
+    return {
+        "exists": bool(snapshot.values),
+        "awaiting_clarification": bool(interrupts),
+        "clarification": clarification,
+    }
+
+
 __all__ = [
     "AgentLLMError",
     "AgentState",
     "LLMProvider",
     "MAX_CRITIC_RETRIES",
     "agent_graph",
+    "analyze_gaps",
+    "analyze_job_fit",
     "build_agent_graph",
     "call_structured",
     "critic_verify",
     "get_llm_providers",
+    "get_thread_snapshot",
     "hitl_clarify",
     "parse_inputs",
-    "analyze_gaps",
     "resume_agent_with_clarification",
     "run_resume_agent",
     "tailor_resume",

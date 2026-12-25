@@ -21,7 +21,7 @@ RUN uv run --frozen --no-dev playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
 
 # 3) Copy application code (preserves existing module layout)
-COPY main.py run.py ./
+COPY main.py run.py mcp_server.py ./
 COPY db ./db
 COPY models ./models
 COPY routes ./routes

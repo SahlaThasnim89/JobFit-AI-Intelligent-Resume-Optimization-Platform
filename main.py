@@ -1,11 +1,14 @@
 
 
-from fastapi import FastAPI
 from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
 
 from db.session import engine
 from models.job_model import Base
+from routes.agent_routes import router as agent_router
 from routes.job_route import router
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -18,6 +21,7 @@ async def lifespan(app: FastAPI):
 app=FastAPI(lifespan=lifespan)
 
 app.include_router(router)
+app.include_router(agent_router)
 
 
 @app.get("/")
