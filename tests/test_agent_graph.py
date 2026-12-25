@@ -272,7 +272,16 @@ async def test_provider_fallback_order_and_fallback_on_failure(
 ) -> None:
     monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-key")
     monkeypatch.setenv("GROQ_API_KEY", "groq-key")
-    monkeypatch.delenv("LLM_FALLBACK_API_KEY", raising=False)
+    for key in (
+        "DEEPSEEK_BASE_URL",
+        "DEEPSEEK_MODEL",
+        "GROQ_BASE_URL",
+        "GROQ_MODEL",
+        "LLM_FALLBACK_API_KEY",
+        "LLM_FALLBACK_BASE_URL",
+        "LLM_FALLBACK_MODEL",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
     providers = ag.get_llm_providers()
     assert [p.name for p in providers] == ["deepseek", "groq"]
