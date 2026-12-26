@@ -127,6 +127,7 @@ LLM calls go through an OpenAI-compatible client with provider fallback:
     |-- test_agent_graph.py
     |-- test_checkpointer.py      # SQLite HITL persistence across restarts
     |-- test_profile_api.py       # Profile upload/POST/GET, URL input, save_to_profile
+    |-- test_profile_and_url.py   # Profile-once flows: JD-only / mocked URL fit + HITL
     `-- test_v2_api_and_mcp.py
 ```
 
@@ -440,7 +441,7 @@ Golden cases in `tests/golden/`:
 | `hallucination_retry.json` | Tailored output invents `AWS` and `Terraform`; critic rejects with fabricated claims and feedback; retry gets the feedback and produces grounded output; `retry_count == 1`. |
 | `hitl_interrupt_resume.json` | Resume lacks must-have `Kubernetes`; graph pauses at `interrupt()` with a clarifying question; resume merges confirmed experience, re-scores, then completes. |
 
-`tests/test_agent_graph.py` also covers bounded critic retries (max 2), skip-clarification flow, deterministic synonym/semantic scoring, provider fallback order, missing-key 503 behavior, Langfuse no-op, and JSON fence parsing. `tests/test_v2_api_and_mcp.py` covers all `/api/v2` routes, status/error mappings, and MCP tool registration/dispatch. `tests/test_checkpointer.py` verifies that HITL threads in `AsyncSqliteSaver` survive a simulated server restart and can be resumed from the persisted SQLite file. `tests/test_profile_api.py` covers manual and resume-based profile creation/merging, real PDF/DOCX/TXT upload extraction, job URL ingestion (fast httpx path, JSON-LD preference, login-wall-to-Playwright fallback, clear 422 on failed/empty/login-walled pages, mutually exclusive `job_description`/`job_url` validation), profile-only fit analysis, `save_to_profile` merging (and opt-out), and input validation errors.
+`tests/test_agent_graph.py` also covers bounded critic retries (max 2), skip-clarification flow, deterministic synonym/semantic scoring, provider fallback order, missing-key 503 behavior, Langfuse no-op, and JSON fence parsing. `tests/test_v2_api_and_mcp.py` covers all `/api/v2` routes, status/error mappings, and MCP tool registration/dispatch. `tests/test_checkpointer.py` verifies that HITL threads in `AsyncSqliteSaver` survive a simulated server restart and can be resumed from the persisted SQLite file. `tests/test_profile_api.py` covers manual and resume-based profile creation/merging, real PDF/DOCX/TXT upload extraction, job URL ingestion (fast httpx path, JSON-LD preference, login-wall-to-Playwright fallback, clear 422 on failed/empty/login-walled pages, mutually exclusive `job_description`/`job_url` validation), profile-only fit analysis, `save_to_profile` merging (and opt-out), and input validation errors. `tests/test_profile_and_url.py` covers the save-once flows end to end: analyze-fit and tailor-start with only `job_description` or a mocked `job_url` (stored profile evidence reused without re-parsing) and HITL answers persisted back to the profile.
 
 ---
 
